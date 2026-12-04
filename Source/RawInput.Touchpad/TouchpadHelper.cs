@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -45,6 +45,7 @@ namespace RawInput.Touchpad
 		}
 
 		private const uint RIDEV_INPUTSINK = 0x00000100;
+		private const uint RIDEV_DEVNOTIFY = 0x00002000;
 
 		[DllImport("User32.dll", SetLastError = true)]
 		private static extern uint GetRawInputData(
@@ -231,6 +232,23 @@ namespace RawInput.Touchpad
 			IntPtr Report,
 			uint ReportLength);
 
+		[DllImport("Hid.dll")]
+		private static extern uint HidP_MaxUsageListLength(
+			HIDP_REPORT_TYPE ReportType,
+			ushort UsagePage,
+			IntPtr PreparsedData);
+
+		[DllImport("Hid.dll")]
+		private static extern uint HidP_GetUsages(
+			HIDP_REPORT_TYPE ReportType,
+			ushort UsagePage,
+			ushort LinkCollection,
+			[Out] ushort[] UsageList,
+			ref uint UsageLength,
+			IntPtr PreparsedData,
+			IntPtr Report,
+			uint ReportLength);
+
 		#endregion
 
 		public static bool Exists()
@@ -297,7 +315,7 @@ namespace RawInput.Touchpad
 			{
 				usUsagePage = 0x000D,
 				usUsage = 0x0005,
-				dwFlags = 0, // WM_INPUT messages come only when the window is in the foreground.
+				dwFlags = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
 				hwndTarget = windowHandle
 			};
 
@@ -305,11 +323,17 @@ namespace RawInput.Touchpad
 		}
 
 		public const int WM_INPUT = 0x00FF;
+		public const int WM_INPUT_DEVICE_CHANGE = 0x00FE;
+		public const int GIDC_REMOVAL = 2;
 		public const int RIM_INPUT = 0;
 		public const int RIM_INPUTSINK = 1;
 
-		public static TouchpadContact[] ParseInput(IntPtr lParam)
+		public static TouchpadContact[][] ParseInput(IntPtr lParam, TouchpadFrameAssembler assembler,
+			out IntPtr device, out double xTolerance, out double yTolerance)
 		{
+			device = IntPtr.Zero;
+			xTolerance = 0;
+			yTolerance = 0;
 			// Get RAWINPUT.
 			uint rawInputSize = 0;
 			uint rawInputHeaderSize = (uint)Marshal.SizeOf<RAWINPUTHEADER>();
@@ -342,25 +366,37 @@ namespace RawInput.Touchpad
 					return null;
 				}
 
-				rawInput = Marshal.PtrToStructure<RAWINPUT>(rawInputPointer);
+				int hidOffset = Marshal.SizeOf<RAWINPUTHEADER>();
+				if (rawInputSize < hidOffset + 8)
+					return null;
 
-				var rawInputData = new byte[rawInputSize];
-				Marshal.Copy(rawInputPointer, rawInputData, 0, rawInputData.Length);
-
-				rawHidRawData = new byte[rawInput.Hid.dwSizeHid * rawInput.Hid.dwCount];
-				int rawInputOffset = (int)rawInputSize - rawHidRawData.Length;
-				Buffer.BlockCopy(rawInputData, rawInputOffset, rawHidRawData, 0, rawHidRawData.Length);
+				rawInput = new RAWINPUT
+				{
+					Header = Marshal.PtrToStructure<RAWINPUTHEADER>(rawInputPointer),
+					Hid = new RAWHID
+					{
+						dwSizeHid = unchecked((uint)Marshal.ReadInt32(rawInputPointer, hidOffset)),
+						dwCount = unchecked((uint)Marshal.ReadInt32(rawInputPointer, hidOffset + 4))
+					}
+				};
+				device = rawInput.Header.hDevice;
+				ulong dataLength = (ulong)rawInput.Hid.dwSizeHid * rawInput.Hid.dwCount;
+				if (rawInput.Header.dwType != RIM_TYPEHID || dataLength == 0 ||
+					dataLength > int.MaxValue || dataLength > rawInputSize - (uint)(hidOffset + 8))
+				{
+					assembler.Reset(rawInput.Header.hDevice);
+					return null;
+				}
+				rawHidRawData = new byte[(int)dataLength];
+				Marshal.Copy(IntPtr.Add(rawInputPointer, hidOffset + 8), rawHidRawData, 0, rawHidRawData.Length);
 			}
 			finally
 			{
 				Marshal.FreeHGlobal(rawInputPointer);
 			}
 
-			// Parse RAWINPUT.
-			IntPtr rawHidRawDataPointer = Marshal.AllocHGlobal(rawHidRawData.Length);
-			Marshal.Copy(rawHidRawData, 0, rawHidRawDataPointer, rawHidRawData.Length);
-
 			IntPtr preparsedDataPointer = IntPtr.Zero;
+			bool success = false;
 			try
 			{
 				uint preparsedDataSize = 0;
@@ -404,76 +440,84 @@ namespace RawInput.Touchpad
 					return null;
 				}
 
-				uint scanTime = 0;
-				uint contactCount = 0;
-				TouchpadContactCreator creator = new();
-				List<TouchpadContact> contacts = new();
-
-				foreach (var valueCap in valueCaps.OrderBy(x => x.LinkCollection))
+				double AxisTolerance(ushort usage)
 				{
-					if (HidP_GetUsageValue(
-						HIDP_REPORT_TYPE.HidP_Input,
-						valueCap.UsagePage,
-						valueCap.LinkCollection,
-						valueCap.Usage,
-						out uint value,
-						preparsedDataPointer,
-						rawHidRawDataPointer,
-						(uint)rawHidRawData.Length) != HIDP_STATUS_SUCCESS)
+					var axis = valueCaps.Take(valueCapsLength).FirstOrDefault(x =>
+						x.LinkCollection != 0 && x.UsagePage == 0x01 &&
+						(x.IsRange ? x.UsageMin <= usage && x.UsageMax >= usage : x.Usage == usage));
+					return Math.Max(0, ((long)axis.LogicalMax - axis.LogicalMin) * 0.005);
+				}
+				xTolerance = AxisTolerance(0x30);
+				yTolerance = AxisTolerance(0x31);
+
+				uint maxUsageCount = HidP_MaxUsageListLength(
+					HIDP_REPORT_TYPE.HidP_Input, 0x0D, preparsedDataPointer);
+				if (maxUsageCount == 0)
+					return null;
+				var usages = new ushort[maxUsageCount];
+				var frames = new List<TouchpadContact[]>();
+				foreach (var report in TouchpadFrameAssembler.SplitReports(
+					rawHidRawData, rawInput.Hid.dwSizeHid, rawInput.Hid.dwCount))
+				{
+					IntPtr reportPointer = Marshal.AllocHGlobal(report.Length);
+					try
 					{
-						continue;
+						Marshal.Copy(report, 0, reportPointer, report.Length);
+						var reportCaps = valueCaps.Take(valueCapsLength)
+							.Where(x => x.ReportID == report[0]).ToArray();
+
+						bool GetValue(ushort page, ushort collection, ushort usage, out uint value) =>
+							HidP_GetUsageValue(HIDP_REPORT_TYPE.HidP_Input, page, collection, usage,
+								out value, preparsedDataPointer, reportPointer, (uint)report.Length) == HIDP_STATUS_SUCCESS;
+
+						if (!GetValue(0x0D, 0, 0x54, out uint contactCount) ||
+							!GetValue(0x0D, 0, 0x56, out uint scanTime))
+							return null;
+
+						uint needed = assembler.ContactsNeeded(rawInput.Header.hDevice, scanTime, contactCount);
+						var collections = reportCaps.Where(x => x.LinkCollection != 0 &&
+							x.UsagePage == 0x0D &&
+							(x.IsRange ? x.UsageMin <= 0x51 && x.UsageMax >= 0x51 : x.Usage == 0x51))
+							.Select(x => x.LinkCollection).Distinct().OrderBy(x => x);
+						var contacts = new List<TouchpadReportContact>();
+						foreach (ushort collection in collections)
+						{
+							if (contacts.Count >= needed)
+								break;
+							if (!GetValue(0x0D, collection, 0x51, out uint id) ||
+								!GetValue(0x01, collection, 0x30, out uint x) ||
+								!GetValue(0x01, collection, 0x31, out uint y))
+								return null;
+
+							uint usageCount = maxUsageCount;
+							if (HidP_GetUsages(HIDP_REPORT_TYPE.HidP_Input, 0x0D, collection,
+								usages, ref usageCount, preparsedDataPointer, reportPointer,
+								(uint)report.Length) != HIDP_STATUS_SUCCESS)
+								return null;
+
+							contacts.Add(new TouchpadReportContact(new TouchpadContact((int)id, (int)x, (int)y),
+								usages.Take((int)usageCount).Contains((ushort)0x42)));
+						}
+
+						if (assembler.Add(rawInput.Header.hDevice, scanTime, contactCount, contacts, out var frame))
+							frames.Add(frame);
 					}
-
-					// Usage Page and ID in Windows Precision Touchpad input reports
-					// https://docs.microsoft.com/en-us/windows-hardware/design/component-guidelines/windows-precision-touchpad-required-hid-top-level-collections#windows-precision-touchpad-input-reports
-					switch (valueCap.LinkCollection)
+					finally
 					{
-						case 0:
-							switch (valueCap.UsagePage, valueCap.Usage)
-							{
-								case (0x0D, 0x56): // Scan Time
-									scanTime = value;
-									break;
-
-								case (0x0D, 0x54): // Contact Count
-									contactCount = value;
-									break;
-							}
-							break;
-
-						default:
-							switch (valueCap.UsagePage, valueCap.Usage)
-							{
-								case (0x0D, 0x51): // Contact ID
-									creator.ContactId = (int)value;
-									break;
-
-								case (0x01, 0x30): // X
-									creator.X = (int)value;
-									break;
-
-								case (0x01, 0x31): // Y
-									creator.Y = (int)value;
-									break;
-							}
-							break;
-					}
-
-					if (creator.TryCreate(out TouchpadContact contact))
-					{
-						contacts.Add(contact);
-						if (contacts.Count >= contactCount)
-							break;
-
-						creator.Clear();
+						Marshal.FreeHGlobal(reportPointer);
 					}
 				}
-
-				return contacts.ToArray();
+				success = true;
+				return frames.ToArray();
+			}
+			catch (InvalidOperationException)
+			{
+				return null;
 			}
 			finally
 			{
-				Marshal.FreeHGlobal(rawHidRawDataPointer);
+				if (!success)
+					assembler.Reset(rawInput.Header.hDevice);
 				Marshal.FreeHGlobal(preparsedDataPointer);
 			}
 		}

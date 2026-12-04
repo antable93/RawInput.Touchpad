@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\RawInput.Touchpad\TouchpadContact.cs" Link="TouchpadContact.cs" />
+    <Compile Include="..\RawInput.Touchpad\TouchpadFrameAssembler.cs" Link="TouchpadFrameAssembler.cs" />
+    <Compile Include="..\RawInput.Touchpad\TouchpadReleaseDebouncer.cs" Link="TouchpadReleaseDebouncer.cs" />
+    <Compile Include="..\RawInput.Touchpad\MouseButtonHoldTracker.cs" Link="MouseButtonHoldTracker.cs" />
+    <Compile Include="..\RawInput.Touchpad\StationaryTouchGesture.cs" Link="StationaryTouchGesture.cs" />
+    <Compile Include="..\RawInput.Touchpad\KeyPressSequencer.cs" Link="KeyPressSequencer.cs" />
+  </ItemGroup>
+</Project>
